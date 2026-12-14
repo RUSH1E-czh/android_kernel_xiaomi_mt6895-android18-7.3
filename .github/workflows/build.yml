@@ -8,7 +8,14 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 180
+    timeout-minutes: 240
+
+    env:
+      JOBS: "2"
+      DISABLE_LTO: "1"
+      MODULE_TARGET: "vendor_dlkm"
+      # 如果自动探测不到 defconfig，取消下面注释并填实际文件名：
+      # DEFCONFIG: "xaga_defconfig"
 
     steps:
       - name: Checkout kernel
@@ -17,11 +24,13 @@ jobs:
           submodules: recursive
           fetch-depth: 1
 
-      - name: Free disk & add swap
+      - name: Free disk & setup swap
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
           sudo apt-get clean
-          sudo fallocate -l 8G /swapfile
+          sudo swapoff -a || true
+          sudo rm -f /swapfile
+          sudo fallocate -l 6G /swapfile || sudo dd if=/dev/zero of=/swapfile bs=1M count=6144 status=progress
           sudo chmod 600 /swapfile
           sudo mkswap /swapfile
           sudo swapon /swapfile
@@ -33,24 +42,44 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y \
             bc bison build-essential ccache curl flex g++-multilib gcc-multilib \
-            git gnupg gperf imagemagick libelf-dev liblz4-tool libssl-dev \
-            libxml2 libxml2-utils lzop pngcrush rsync schedtool squashfs-tools \
-            xsltproc zip zlib1g-dev python3 cpio
+            binutils-aarch64-linux-gnu git gnupg gperf imagemagick \
+            libelf-dev liblz4-tool libssl-dev libxml2 libxml2-utils \
+            lzop pngcrush rsync schedtool squashfs-tools xsltproc zip \
+            zlib1g-dev python3 cpio unzip
 
       - name: Get AOSP Clang
         run: |
-          # 可按仓库要求换版本
-          CLANG_URL="https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/main/clang-r547379.tar.gz"
+          set -e
           mkdir -p "$RUNNER_TEMP/clang"
-          curl -L "$CLANG_URL" | tar -xz -C "$RUNNER_TEMP/clang"
+
+          # 优先读仓库 build.config 里的 Clang 版本
+          CLANG_VER=$(grep -rhE 'CLANG_VERSION|LLVM_PREBUILTS_VERSION' build.config* 2>/dev/null \
+            | head -n1 | cut -d= -f2 | tr -d '"' || true)
+
+          CANDIDATES=()
+          [ -n "$CLANG_VER" ] && CANDIDATES+=("$CLANG_VER")
+          CANDIDATES+=("clang-r547379" "clang-r522817" "clang-r510928")
+
+          OK=0
+          for v in "${CANDIDATES[@]}"; do
+            echo "[*] Trying $v ..."
+            if curl -fL "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/main/${v}.tar.gz" \
+              | tar -xz -C "$RUNNER_TEMP/clang"; then
+              echo "[+] Clang ready: $v"
+              OK=1
+              break
+            fi
+            rm -rf "$RUNNER_TEMP/clang"/*
+          done
+
+          if [ "$OK" != "1" ]; then
+            echo "[-] Failed to download AOSP Clang, check version/path"
+            exit 1
+          fi
+
           echo "CLANG_PATH=$RUNNER_TEMP/clang" >> "$GITHUB_ENV"
 
       - name: Build AK3
-        env:
-          DISABLE_LTO: "1"
-          MODULE_TARGET: "vendor_dlkm"
-          # 如自动探测失败，手动填：
-          # DEFCONFIG: "xaga_defconfig"
         run: |
           chmod +x build_ak3.sh
           ./build_ak3.sh
